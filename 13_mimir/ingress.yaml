@@ -1,0 +1,27 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mimir
+  namespace: observability
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: mimir.localhost
+      http:
+        paths:
+          - path: /prometheus/api/v1/rules
+            pathType: Prefix
+            backend:
+              service: {name: mimir-ruler, port: {number: 8080}}
+          - path: /prometheus/api/v1/alerts
+            pathType: Prefix
+            backend:
+              service: {name: mimir-ruler, port: {number: 8080}}
+          - path: /prometheus
+            pathType: Prefix
+            backend:
+              service: {name: mimir-query-frontend, port: {number: 8080}}
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: mimir-distributor, port: {number: 8080}}

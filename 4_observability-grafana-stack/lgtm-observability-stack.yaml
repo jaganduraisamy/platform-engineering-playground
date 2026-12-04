@@ -177,6 +177,10 @@ data:
       - url: http://vminsert.observability.svc.cluster.local:8480/insert/0/prometheus/api/v1/write
         queue_config:
           max_samples_per_send: 1000
+      # Mimir (13_mimir/): same samples, written under tenant "homelab".
+      - url: http://mimir-distributor.observability.svc.cluster.local:8080/api/v1/push
+        headers:
+          X-Scope-OrgID: homelab
     scrape_configs:
       - job_name: prometheus
         static_configs:
@@ -444,6 +448,14 @@ data:
         type: prometheus
         access: proxy
         url: http://vmselect.observability.svc.cluster.local:8481/select/0/prometheus
+      - name: Mimir
+        type: prometheus
+        access: proxy
+        url: http://mimir-query-frontend.observability.svc.cluster.local:8080/prometheus
+        jsonData:
+          httpHeaderName1: X-Scope-OrgID
+        secureJsonData:
+          httpHeaderValue1: homelab
 ---
 apiVersion: v1
 kind: ConfigMap

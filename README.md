@@ -22,6 +22,7 @@ Everything runs on one Kind cluster, numbered in the order I built them. Steps 1
 | **10** | OpenCost — Kubernetes cost allocation | [10_opencost-cost-analysis/](10_opencost-cost-analysis/) | `./install-opencost.sh` | `./uninstall-opencost.sh` |
 | **11** | Thanos + SeaweedFS — Prometheus long-term storage, global query | [11_thanos/](11_thanos/) | `./deploy-thanos.sh` | `./uninstall-thanos.sh` |
 | **12** | VictoriaMetrics — alternative long-term storage (cluster mode, one pod per component), remote_write from step 4 | [12_victoria-metrics/](12_victoria-metrics/) | `./deploy-victoriametrics.sh` | `./uninstall-victoriametrics.sh` |
+| **13** | Grafana Mimir: multi-tenant long-term storage on object storage and Kafka, one pod per component | [13_mimir/](13_mimir/) | `./deploy-mimir.sh` | `./uninstall-mimir.sh` |
 
 Not a lab yet, but on deck — RBAC/policy/secrets, Elasticsearch, Backstage, Terraform: see the roadmap doc above.
 
