@@ -51,6 +51,7 @@ Aligned with [AGENTS.md](../AGENTS.md): one experiment at a time, README with st
 | Alerting examples / SLOs | Partial — add examples | Extend step 4 or `observability/` |
 | **Thanos** — Prometheus HA + long-term metrics on object storage | Covered — [`11_thanos/`](../11_thanos/) | — |
 | **VictoriaMetrics** — alt. long-term metrics, cluster mode (one pod per component) | Covered — [`12_victoria-metrics/`](../12_victoria-metrics/) | — |
+| **Grafana Mimir** — multi-tenant long-term metrics, ingest storage (Kafka + object storage) | Covered — [`13_mimir/`](../13_mimir/) | — |
 | **Elasticsearch** — logs/docs, index templates, ILM / mappings | Planned | `observability/` |
 
 ### 4. Delivery & GitOps
@@ -143,12 +144,13 @@ Done (Kind lab spine)
 10. 10_opencost-cost-analysis/    → Kubernetes cost allocation on step 4's Prometheus
 11. 11_thanos/                    → Thanos long-term storage on step 4's Prometheus
 12. 12_victoria-metrics/          → VictoriaMetrics (cluster mode) as alt. long-term storage
+13. 13_mimir/                     → Mimir (ingest storage) as multi-tenant long-term storage
 
 Next capability areas
-13. security/                     → RBAC, policy, secrets
-14. observability/                → Elasticsearch (optional scale-out)
-15. idp/                          → Backstage (minimal)
-16. terraform/                    → IaC foundations
+14. security/                     → RBAC, policy, secrets
+15. observability/                → Elasticsearch (optional scale-out)
+16. idp/                          → Backstage (minimal)
+17. terraform/                    → IaC foundations
 ```
 
 ---

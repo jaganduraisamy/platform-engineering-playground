@@ -1,0 +1,595 @@
+# Mimir 3.x, ingest storage mode. One pod per component, same image and config, only -target differs.
+# Block timings below are shortened for the lab (defaults in comments).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mimir-config
+  namespace: observability
+data:
+  mimir.yaml: |
+    multitenancy_enabled: true
+    usage_stats:
+      enabled: false
+    common:
+      storage:
+        backend: s3
+        s3:
+          endpoint: mimir-objstore:8333
+          access_key_id: mimiradmin
+          secret_access_key: mimiradmin
+          insecure: true
+    ingest_storage:
+      enabled: true
+      kafka:
+        address: mimir-kafka:9092
+        topic: mimir-ingest
+        auto_create_topic_default_partitions: 1
+    memberlist:
+      join_members:
+        - dns+mimir-memberlist:7946
+    distributor:
+      remote_timeout: 5s
+    ingester:
+      push_grpc_method_enabled: false
+      ring:
+        replication_factor: 1
+      partition_ring:
+        min_partition_owners_count: 1
+        min_partition_owners_duration: 10s
+    blocks_storage:
+      s3:
+        bucket_name: mimir-blocks
+      tsdb:
+        dir: /data/tsdb
+        block_ranges_period: [10m]          # default 2h
+        head_compaction_interval: 1m
+        head_compaction_idle_timeout: 15m
+        ship_interval: 1m
+        retention_period: 40m               # default 13h
+      bucket_store:
+        sync_dir: /data/tsdb-sync
+        sync_interval: 1m                   # default 15m
+        ignore_blocks_within: 0s
+    querier:
+      query_store_after: 15m                # default 12h
+    compactor:
+      data_dir: /data/compactor
+      compaction_interval: 5m
+      cleanup_interval: 1m
+    store_gateway:
+      sharding_ring:
+        replication_factor: 1
+    query_scheduler:
+      service_discovery_mode: ring
+    ruler:
+      rule_path: /data/rules-tmp
+    ruler_storage:
+      backend: local
+      local:
+        directory: /etc/mimir-rules
+    limits:
+      query_ingesters_within: 30m           # default 13h
+      compactor_blocks_retention_period: 7d
+---
+# Rules for tenant homelab, mounted at /etc/mimir-rules/homelab/.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mimir-rules
+  namespace: observability
+data:
+  rules.yaml: |
+    groups:
+      - name: homelab
+        interval: 30s
+        rules:
+          - record: job:up:sum
+            expr: sum by (job) (up)
+          - alert: TargetDown
+            expr: up == 0
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ $labels.job }} target is down"
+---
+# Gossip endpoint all components join to form the rings.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir-memberlist
+  namespace: observability
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    part-of: mimir
+  ports:
+    - {name: gossip, port: 7946, targetPort: 7946}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mimir-distributor
+  namespace: observability
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir-distributor
+  template:
+    metadata:
+      labels:
+        app: mimir-distributor
+        part-of: mimir
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.6
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+            - -target=distributor
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9095}
+            - {name: gossip, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: config
+          configMap: {name: mimir-config}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir-distributor
+  namespace: observability
+spec:
+  selector:
+    app: mimir-distributor
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+    - {name: grpc, port: 9095, targetPort: 9095}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mimir-ingester-zone-a
+  namespace: observability
+spec:
+  serviceName: mimir-memberlist
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir-ingester-zone-a
+  template:
+    metadata:
+      labels:
+        app: mimir-ingester-zone-a
+        part-of: mimir
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.6
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+            - -target=ingester
+            - -ingester.ring.instance-availability-zone=zone-a
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9095}
+            - {name: gossip, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 1Gi}
+      volumes:
+        - name: config
+          configMap: {name: mimir-config}
+  # Persistent on purpose: Kafka keeps this ingester's read offset, so an empty disk after restart means partial query results.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: standard
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mimir-ingester-zone-b
+  namespace: observability
+spec:
+  serviceName: mimir-memberlist
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir-ingester-zone-b
+  template:
+    metadata:
+      labels:
+        app: mimir-ingester-zone-b
+        part-of: mimir
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.6
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+            - -target=ingester
+            - -ingester.ring.instance-availability-zone=zone-b
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9095}
+            - {name: gossip, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 1Gi}
+      volumes:
+        - name: config
+          configMap: {name: mimir-config}
+  # Persistent on purpose: Kafka keeps this ingester's read offset, so an empty disk after restart means partial query results.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: standard
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mimir-query-frontend
+  namespace: observability
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir-query-frontend
+  template:
+    metadata:
+      labels:
+        app: mimir-query-frontend
+        part-of: mimir
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.6
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+            - -target=query-frontend
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9095}
+            - {name: gossip, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: config
+          configMap: {name: mimir-config}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir-query-frontend
+  namespace: observability
+spec:
+  selector:
+    app: mimir-query-frontend
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+    - {name: grpc, port: 9095, targetPort: 9095}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mimir-query-scheduler
+  namespace: observability
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir-query-scheduler
+  template:
+    metadata:
+      labels:
+        app: mimir-query-scheduler
+        part-of: mimir
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.6
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+            - -target=query-scheduler
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9095}
+            - {name: gossip, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: config
+          configMap: {name: mimir-config}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir-query-scheduler
+  namespace: observability
+spec:
+  selector:
+    app: mimir-query-scheduler
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+    - {name: grpc, port: 9095, targetPort: 9095}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mimir-querier
+  namespace: observability
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir-querier
+  template:
+    metadata:
+      labels:
+        app: mimir-querier
+        part-of: mimir
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.6
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+            - -target=querier
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9095}
+            - {name: gossip, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: config
+          configMap: {name: mimir-config}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mimir-store-gateway
+  namespace: observability
+spec:
+  serviceName: mimir-memberlist
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir-store-gateway
+  template:
+    metadata:
+      labels:
+        app: mimir-store-gateway
+        part-of: mimir
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.6
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+            - -target=store-gateway
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9095}
+            - {name: gossip, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: config
+          configMap: {name: mimir-config}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mimir-compactor
+  namespace: observability
+spec:
+  serviceName: mimir-memberlist
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir-compactor
+  template:
+    metadata:
+      labels:
+        app: mimir-compactor
+        part-of: mimir
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.6
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+            - -target=compactor
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9095}
+            - {name: gossip, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: config
+          configMap: {name: mimir-config}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mimir-ruler
+  namespace: observability
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir-ruler
+  template:
+    metadata:
+      labels:
+        app: mimir-ruler
+        part-of: mimir
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.6
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+            - -target=ruler
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9095}
+            - {name: gossip, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+            - {name: rules, mountPath: /etc/mimir-rules/homelab}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: config
+          configMap: {name: mimir-config}
+        - name: data
+          emptyDir: {}
+        - name: rules
+          configMap: {name: mimir-rules}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir-ruler
+  namespace: observability
+spec:
+  selector:
+    app: mimir-ruler
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+    - {name: grpc, port: 9095, targetPort: 9095}

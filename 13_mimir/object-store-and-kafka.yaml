@@ -1,0 +1,200 @@
+# Mimir's dependencies: own SeaweedFS (S3 bucket) and a single-node Kafka.
+# Separate from 11_thanos's SeaweedFS, which has no free volume slots.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mimir-objstore-data
+  namespace: observability
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mimir-objstore-s3-config
+  namespace: observability
+type: Opaque
+stringData:
+  s3.json: |
+    {
+      "identities": [
+        {
+          "name": "mimir",
+          "credentials": [{"accessKey": "mimiradmin", "secretKey": "mimiradmin"}],
+          "actions": ["Admin", "Read", "Write", "List"]
+        }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mimir-objstore
+  namespace: observability
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mimir-objstore
+  template:
+    metadata:
+      labels:
+        app: mimir-objstore
+    spec:
+      containers:
+        - name: seaweedfs
+          image: chrislusf/seaweedfs:4.48
+          # volume.max is a slot count. 20 slots ran out after ~6 days ("Not enough data nodes found").
+          args:
+            - server
+            - -dir=/data
+            - -master.volumeSizeLimitMB=64
+            - -volume.max=100
+            - -filer
+            - -s3
+            - -s3.config=/etc/seaweedfs/s3.json
+          ports:
+            - name: s3
+              containerPort: 8333
+            - name: filer
+              containerPort: 8888
+          readinessProbe:
+            tcpSocket:
+              port: 8333
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 8888
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: s3-config
+              mountPath: /etc/seaweedfs
+              readOnly: true
+          resources:
+            requests: {cpu: 100m, memory: 512Mi}
+            limits: {cpu: 500m, memory: 1280Mi}   # 768Mi was OOMKilled 27 times
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: mimir-objstore-data
+        - name: s3-config
+          secret:
+            secretName: mimir-objstore-s3-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir-objstore
+  namespace: observability
+spec:
+  selector:
+    app: mimir-objstore
+  ports:
+    - {name: s3, port: 8333, targetPort: 8333}
+    - {name: filer, port: 8888, targetPort: 8888}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-mimir-bucket
+  namespace: observability
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: create-bucket
+          image: curlimages/curl:8.22.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until curl -sf -X POST "http://mimir-objstore:8888/buckets/mimir-blocks/"; do sleep 3; done
+              echo "bucket mimir-blocks ready"
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+---
+# Single-node KRaft broker on emptyDir.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mimir-kafka
+  namespace: observability
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mimir-kafka
+  template:
+    metadata:
+      labels:
+        app: mimir-kafka
+    spec:
+      # Kubernetes service env vars (KAFKA_*) would break the image.
+      enableServiceLinks: false
+      containers:
+        - name: kafka
+          image: apache/kafka:3.8.0
+          ports:
+            - {name: kafka, containerPort: 9092}
+          env:
+            - {name: KAFKA_NODE_ID, value: "1"}
+            - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093"}
+            - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://mimir-kafka:9092"}
+            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT"}
+            - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: "CONTROLLER"}
+            - {name: KAFKA_INTER_BROKER_LISTENER_NAME, value: "PLAINTEXT"}
+            - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093"}
+            - {name: CLUSTER_ID, value: "MkU3OEVBNTcwNTJENDM2Qk"}
+            - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "1"}
+            # Mimir records reach ~15MB; Kafka's default limit is 1MB.
+            - {name: KAFKA_MESSAGE_MAX_BYTES, value: "16000000"}
+            - {name: KAFKA_REPLICA_FETCH_MAX_BYTES, value: "16000000"}
+            - {name: KAFKA_LOG_RETENTION_HOURS, value: "2"}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xms256m -Xmx512m"}
+          readinessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - {name: data, mountPath: /tmp/kraft-combined-logs}
+          resources:
+            requests: {cpu: 200m, memory: 512Mi}
+            limits: {cpu: "1", memory: 1Gi}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir-kafka
+  namespace: observability
+spec:
+  selector:
+    app: mimir-kafka
+  ports:
+    - {name: kafka, port: 9092, targetPort: 9092}
