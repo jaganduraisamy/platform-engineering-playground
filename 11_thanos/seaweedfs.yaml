@@ -51,15 +51,15 @@ spec:
       containers:
         - name: seaweedfs
           image: chrislusf/seaweedfs:4.48
-          # -volume.max is a slot count, not a size. SeaweedFS grows volumes in
-          # batches, and at 7 slots it filled in ~24 days of Thanos blocks and
-          # every S3 call then timed out ("Not enough data nodes found").
-          # 20 x 256MB = 5GB max; local-path does not enforce the PVC size.
+          # -volume.max is a slot count, not a size. When slots run out every
+          # S3 call times out ("Not enough data nodes found"): 7 slots filled
+          # in ~24 days, 20 in ~2 months. 200 x 64MB caps disk use at 12.8GB;
+          # local-path does not enforce the PVC size.
           args:
             - server
             - -dir=/data
-            - -master.volumeSizeLimitMB=256
-            - -volume.max=20
+            - -master.volumeSizeLimitMB=64
+            - -volume.max=200
             - -filer
             - -s3
             - -s3.config=/etc/seaweedfs/s3.json
@@ -90,7 +90,7 @@ spec:
               memory: 256Mi
             limits:
               cpu: 500m
-              memory: 768Mi
+              memory: 2Gi
       volumes:
         - name: data
           persistentVolumeClaim:

@@ -99,7 +99,7 @@ kubectl -n observability delete pod mimir-ingester-zone-a-0
 ## What we observed
 
 - **Ingesters need persistent disks.** On `emptyDir`, a restarted ingester resumed Kafka from its committed offset but had lost earlier data. The same query returned full or partial results depending on which zone answered, always HTTP 200. With PVCs, 25 of 25 queries were correct during a restart and counts matched Prometheus.
-- **SeaweedFS slots.** With `-volume.max=20` the bucket stopped accepting uploads after about 6 days (`Not enough data nodes found`). Now 100 slots of 64 MB, with a 1280Mi memory limit (768Mi was OOMKilled).
+- **SeaweedFS slots.** With `-volume.max=20` the bucket stopped accepting uploads after about 6 days (`Not enough data nodes found`). Now 200 slots of 64 MB (100 also filled after about 8 days), with a 1280Mi memory limit (768Mi was OOMKilled).
 - **Mac sleep.** Ring heartbeats go stale and queries may hang or return 500 for a few minutes after wake. Restart the Mimir pods if they do not recover.
 - **Prometheus disk.** Step 4's Prometheus uses a 2Gi memory-backed volume that eventually fills, after which nothing is scraped. Restart Prometheus to clear it.
 

@@ -50,12 +50,12 @@ spec:
       containers:
         - name: seaweedfs
           image: chrislusf/seaweedfs:4.48
-          # volume.max is a slot count. 20 slots ran out after ~6 days ("Not enough data nodes found").
+          # volume.max is a slot count. 20 slots ran out after ~6 days, 100 after ~8 ("Not enough data nodes found"). 200 x 64MB caps disk use at 12.8GB.
           args:
             - server
             - -dir=/data
             - -master.volumeSizeLimitMB=64
-            - -volume.max=100
+            - -volume.max=200
             - -filer
             - -s3
             - -s3.config=/etc/seaweedfs/s3.json
